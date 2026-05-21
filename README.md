@@ -4,6 +4,8 @@
 この手引書では、frontend と backend を ECS Fargate 上で 1 つの Web アプリケーションとして公開する手順を説明します。
 CloudFormation の `FrontendSourceRepositoryUrl` / `BackendSourceRepositoryUrl` には、CodeBuild が参照するソースコードの GitHub リポジトリ URL を指定します。
 
+> frontend と backend は別のサービスを立ち上げる前提となっています。frontend と backend を 1 つのサービスで実現する構成は、single_service ブランチを参照してください。
+
 ## このテンプレートで作成するもの
 
 - ネットワーク
@@ -13,8 +15,9 @@ CloudFormation の `FrontendSourceRepositoryUrl` / `BackendSourceRepositoryUrl` 
   - ALB (`cicd-alb`) と HTTP Listener (80)
 - アプリ実行基盤
   - ECS Cluster (`ecs-cluster`)
-  - ECS TaskDefinition (`webapp-task`)
-  - ECS Service (`webapp-task-service`, 作成タイミングを切替可能)
+  - ECS TaskDefinition (`webapp-frontend-task`, `webapp-backend-task`)
+  - ECS Service (`frontend-task-service`, `backend-task-service`, 作成タイミングを切替可能)
+  - ECS Service Discovery (`backend.cicd.local`)
 - イメージ管理
   - ECR リポジトリ (`cicd/frontend`, `cicd/backend`)
 - デプロイ基盤
@@ -27,7 +30,7 @@ CloudFormation の `FrontendSourceRepositoryUrl` / `BackendSourceRepositoryUrl` 
 ## 事前に理解しておくこと
 
 1. 公開先は ALB の HTTP URL です。Route53 や HTTPS はこのテンプレートに含めていません。
-2. frontend と backend のコンテナは同じ TaskDefinition に含まれ、ECS Fargate 上で一緒に動作します。
+2. frontend と backend は別 TaskDefinition / 別 Service として動作し、frontend から backend は ECS Service Discovery (`backend.cicd.local`) で接続します。
 3. 初回デプロイは 2 段階です。先にインフラだけ作成し、その後にコンテナイメージを push してから ECS Service を有効化します。
 4. `FrontendSourceRepositoryUrl` と `BackendSourceRepositoryUrl` は必須です。frontend と backend のソースコードが入った GitHub リポジトリ URL を指定してください。
 5. `CreateTaskRoles=true` にすると、ECS 用 IAM ロールをこのスタックで自動作成します。
@@ -111,12 +114,12 @@ aws cloudformation describe-stacks \
   - `AWS_REGION`: デプロイ先リージョン
   - `ECR_CONTAINER_NAME`: `cicd/frontend`
   - `ECS_CLUSTER_NAME`: `ecs-cluster`
-  - `ECS_SERVICE`: `webapp-task-service`
+  - `ECS_SERVICE`: `frontend-task-service`
 - backend 用 CodeBuild プロジェクト
   - `AWS_REGION`: デプロイ先リージョン
   - `ECR_CONTAINER_NAME`: `cicd/backend`
   - `ECS_CLUSTER_NAME`: `ecs-cluster`
-  - `ECS_SERVICE`: `webapp-task-service`
+  - `ECS_SERVICE`: `backend-task-service`
 
 補足:
 
@@ -175,7 +178,7 @@ aws ecs describe-services \
   --profile "$AWS_PROFILE" \
   --region "$AWS_REGION" \
   --cluster ecs-cluster \
-  --services webapp-task-service
+  --services frontend-task-service backend-task-service
 ```
 
 公開 URL 確認:

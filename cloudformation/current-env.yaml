@@ -47,6 +47,11 @@ Parameters:
     Default: 2
     MinValue: 2
     Description: ECS Service で起動するタスク数です。
+  BackendDesiredCount:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    Description: backend 用 ECS Service で起動するタスク数です。
   TaskCpu:
     Type: String
     Default: '1024'
@@ -99,6 +104,14 @@ Parameters:
   BackendSourceRepositoryUrl:
     Type: String
     Description: CodeBuild が参照する backend ソースコードの GitHub リポジトリ URL です。
+  ServiceDiscoveryNamespaceName:
+    Type: String
+    Default: cicd.local
+    Description: ECS Service Discovery で使う Private DNS namespace 名です。
+  BackendDiscoveryServiceName:
+    Type: String
+    Default: backend
+    Description: backend 用 Service Discovery のサービス名です。
 
 Conditions:
   ShouldCreateEcr: !Equals [!Ref CreateEcrRepositories, 'true']
@@ -317,6 +330,27 @@ Resources:
       ToPort: 4000
       SourceSecurityGroupId: !Ref EcsSecurityGroup
 
+  BackendEcsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Backend ECS service/task security group
+      VpcId: !Ref VPC
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: backend-ecs-sg
+
+  BackendEcsSecurityGroupIngressFromFrontend:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref BackendEcsSecurityGroup
+      IpProtocol: tcp
+      FromPort: 4000
+      ToPort: 4000
+      SourceSecurityGroupId: !Ref EcsSecurityGroup
+
   EcsCluster:
     Type: AWS::ECS::Cluster
     Properties:
@@ -327,6 +361,29 @@ Resources:
     Properties:
       LogGroupName: /ecs/webapp-task
       RetentionInDays: 14
+
+  BackendLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /ecs/backend-task
+      RetentionInDays: 14
+
+  ServiceDiscoveryNamespace:
+    Type: AWS::ServiceDiscovery::PrivateDnsNamespace
+    Properties:
+      Name: !Ref ServiceDiscoveryNamespaceName
+      Vpc: !Ref VPC
+
+  BackendDiscoveryService:
+    Type: AWS::ServiceDiscovery::Service
+    Properties:
+      Name: !Ref BackendDiscoveryServiceName
+      NamespaceId: !Ref ServiceDiscoveryNamespace
+      DnsConfig:
+        DnsRecords:
+          - Type: A
+            TTL: 10
+        RoutingPolicy: MULTIVALUE
 
   EcrFrontend:
     Type: AWS::ECR::Repository
@@ -477,7 +534,7 @@ Resources:
   WebappTaskDefinition:
     Type: AWS::ECS::TaskDefinition
     Properties:
-      Family: webapp-task
+      Family: webapp-frontend-task
       RequiresCompatibilities:
         - FARGATE
       NetworkMode: awsvpc
@@ -495,6 +552,9 @@ Resources:
         - Name: frontend
           Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${FrontendRepositoryName}:${FrontendImageTag}
           Essential: true
+          Environment:
+            - Name: BACKEND_API_BASE_URL
+              Value: !Sub http://${BackendDiscoveryServiceName}.${ServiceDiscoveryNamespaceName}:4000
           PortMappings:
             - ContainerPort: 5000
               Protocol: tcp
@@ -504,6 +564,25 @@ Resources:
               awslogs-group: !Ref LogGroup
               awslogs-region: !Ref AWS::Region
               awslogs-stream-prefix: frontend
+
+  BackendTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: webapp-backend-task
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      ExecutionRoleArn: !If
+        - ShouldCreateTaskRoles
+        - !GetAtt EcsTaskExecutionRole.Arn
+        - !Sub arn:aws:iam::${AWS::AccountId}:role/${EcsTaskExecutionRoleName}
+      TaskRoleArn: !If
+        - ShouldCreateTaskRoles
+        - !GetAtt EcsTaskRole.Arn
+        - !Sub arn:aws:iam::${AWS::AccountId}:role/${EcsTaskRoleName}
+      ContainerDefinitions:
         - Name: backend
           Image: !Sub ${AWS::AccountId}.dkr.ecr.${AWS::Region}.amazonaws.com/${BackendRepositoryName}:${BackendImageTag}
           Essential: true
@@ -513,7 +592,7 @@ Resources:
           LogConfiguration:
             LogDriver: awslogs
             Options:
-              awslogs-group: !Ref LogGroup
+              awslogs-group: !Ref BackendLogGroup
               awslogs-region: !Ref AWS::Region
               awslogs-stream-prefix: backend
 
@@ -558,7 +637,7 @@ Resources:
     Condition: ShouldCreateService
     DependsOn: HttpListener
     Properties:
-      ServiceName: webapp-task-service
+      ServiceName: frontend-task-service
       Cluster: !Ref EcsCluster
       TaskDefinition: !Ref WebappTaskDefinition
       DesiredCount: !Ref DesiredCount
@@ -576,6 +655,26 @@ Resources:
           ContainerPort: 5000
           TargetGroupArn: !Ref FrontendTargetGroup
 
+  BackendService:
+    Type: AWS::ECS::Service
+    Condition: ShouldCreateService
+    Properties:
+      ServiceName: backend-task-service
+      Cluster: !Ref EcsCluster
+      TaskDefinition: !Ref BackendTaskDefinition
+      DesiredCount: !Ref BackendDesiredCount
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups:
+            - !Ref BackendEcsSecurityGroup
+          Subnets:
+            - !Ref PrivateSubnet1
+            - !Ref PrivateSubnet2
+      ServiceRegistries:
+        - RegistryArn: !GetAtt BackendDiscoveryService.Arn
+
 Outputs:
   VpcId:
     Value: !Ref VPC
@@ -590,10 +689,17 @@ Outputs:
     Value: !Ref WebappService
   TaskDefinitionArn:
     Value: !Ref WebappTaskDefinition
+  BackendTaskDefinitionArn:
+    Value: !Ref BackendTaskDefinition
   AlbDnsName:
     Value: !GetAtt ApplicationLoadBalancer.DNSName
   FrontendTargetGroupArn:
     Value: !Ref FrontendTargetGroup
+  BackendServiceName:
+    Condition: ShouldCreateService
+    Value: !Ref BackendService
+  BackendServiceDiscoveryEndpoint:
+    Value: !Sub ${BackendDiscoveryServiceName}.${ServiceDiscoveryNamespaceName}
   FrontendCodeBuildProjectName:
     Condition: ShouldCreateCodeBuildProjects
     Value: !Ref FrontendCodeBuildProject
